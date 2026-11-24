@@ -19,7 +19,7 @@
 //! after its second run (cubecl's speed factor). A candidate's
 //! priority is therefore a claim about which candidate to *try first*, never
 //! about which can win: a wrong priority costs a compile, and a round with no
-//! bound compiles the whole group.
+//! bound compiles the whole group unless the caller supplies a patience policy.
 //!
 //! One claim is a proof rather than a judgement, and it takes a candidate out
 //! of the round: a setting that compiles a launch an earlier candidate already
@@ -55,8 +55,8 @@ use super::roofline::{Bounded, ReadCold};
 use super::{CandidatePriority, GroupPriority, Roofline, TuneCandidate, priority_of};
 use core::fmt::Display;
 use cubecl::tune::{
-    AutotuneKey, CloneInputGenerator, InputGenerator, KeyGenerator, OrderedSettings, Tunable,
-    TunableSet, TuneGroup, TuneInputs,
+    AutotuneKey, CloneInputGenerator, InputGenerator, KeyGenerator, OrderedSettings, Patience,
+    Tunable, TunableSet, TuneGroup, TuneInputs,
 };
 use std::sync::Arc;
 
@@ -158,15 +158,27 @@ impl<K: AutotuneKey, I: TuneInputs, O: 'static, Id: Identity> Autotune<K, I, O, 
                 groups: Vec::new(),
                 measured,
             },
-            floor: GroupLayout::priority_group("floor", GroupPriority::FALLBACK),
+            floor: GroupLayout::priority_group("floor", GroupPriority::FALLBACK, None),
         }
     }
 
     /// Register the group `name` at the priority the configuration gave it, and
     /// take the handle its candidates join.
     pub fn group(&mut self, name: &'static str, priority: GroupPriority) -> TuneGroup<K> {
-        self.layout.groups.push((name, priority));
-        GroupLayout::priority_group(name, priority)
+        self.group_with_patience(name, priority, None)
+    }
+
+    /// Register an ordered group with an explicit stopping policy. The policy joins the
+    /// persisted candidate identity, so a different budget cannot reuse the old answer.
+    /// Native adaptive tuning uses the policy; other sampling strategies retain their behavior.
+    pub fn group_with_patience(
+        &mut self,
+        name: &'static str,
+        priority: GroupPriority,
+        patience: Option<Patience>,
+    ) -> TuneGroup<K> {
+        self.layout.groups.push((name, priority, patience));
+        GroupLayout::priority_group(name, priority, patience)
     }
 
     /// Add a candidate to `group`, tried with the highest-priority candidates
@@ -186,7 +198,7 @@ impl<K: AutotuneKey, I: TuneInputs, O: 'static, Id: Identity> Autotune<K, I, O, 
     /// For a kernel this crate did not write and cannot prioritize — a routine of
     /// cubek's — measured only where the family's own candidates fall short of
     /// the roofline: a bounded round that finds its answer among them never
-    /// compiles this one, and a round that does not reaches it still.
+    /// compiles this one. A round without a patience policy otherwise reaches it.
     pub fn candidate_after(self, group: &TuneGroup<K>, tunable: Tunable<K, I, O, Id>) -> Self {
         self.at(group, tunable, |_| Some(CandidatePriority::LAST))
     }
@@ -292,9 +304,8 @@ impl<K: AutotuneKey, I: TuneInputs, O: 'static, Id: Identity> Autotune<K, I, O, 
     /// candidate ends the round. At `full` every candidate is measured. The
     /// peaks are cubecl's own probes, cached per device.
     ///
-    /// Without this, a group's order decides nothing: every candidate of it is
-    /// compiled and the fastest wins, which is a priority's cost with none of
-    /// its return.
+    /// Without a bound or an explicit patience policy, every candidate is compiled and
+    /// the fastest wins, so the group's order saves no compilation.
     ///
     /// The same statement makes the round **read cold**. A problem whose bytes
     /// fit the device's last-level cache would otherwise be measured from it —
@@ -368,7 +379,7 @@ impl<K: AutotuneKey, I: TuneInputs, O: 'static, Id: Identity> Autotune<K, I, O, 
     /// The candidate sits in a group cubecl never plans (the `GroupPriority`
     /// below every planned one), so it costs a string and no measurement.
     pub fn finish(self) -> TunableSet<K, I, O, Id> {
-        let unplanned = GroupLayout::priority_group("group-layout", GroupPriority::UNPLANNED);
+        let unplanned = GroupLayout::priority_group("group-layout", GroupPriority::UNPLANNED, None);
         self.set.with(
             Id::named(&self.layout.to_string(), |_| {
                 Err::<O, String>("the group layout is a name, not a kernel".to_string())
@@ -382,7 +393,7 @@ impl<K: AutotuneKey, I: TuneInputs, O: 'static, Id: Identity> Autotune<K, I, O, 
 /// candidate naming the layout is named by ([`Autotune::finish`]), as one name.
 struct GroupLayout {
     /// Every group a file can name, in the order the family registered them.
-    groups: Vec<(&'static str, GroupPriority)>,
+    groups: Vec<(&'static str, GroupPriority, Option<Patience>)>,
     /// What the candidates are measured on, where it is not a clone of the call
     /// — named in the layout tunable for the reason
     /// [`measured_on`](Autotune::measured_on) gives.
@@ -391,11 +402,15 @@ struct GroupLayout {
 
 impl GroupLayout {
     /// A group at a fixed priority, whatever the key. Ordered: its candidates'
-    /// priorities say what to try first, not what to leave out. Every member is measured: no
-    /// patience cuts the group short.
-    fn priority_group<K: AutotuneKey>(name: &str, priority: GroupPriority) -> TuneGroup<K> {
+    /// priorities say what to try first, not what to leave out. An explicit patience policy
+    /// may end its measurements early.
+    fn priority_group<K: AutotuneKey>(
+        name: &str,
+        priority: GroupPriority,
+        patience: Option<Patience>,
+    ) -> TuneGroup<K> {
         let priority = priority.get();
-        TuneGroup::ordered(name, move |_key| priority, OrderedSettings::default())
+        TuneGroup::ordered(name, move |_key| priority, OrderedSettings { patience })
     }
 
     /// The priority a candidate of a one-candidate group sits at — the floor's,
@@ -409,8 +424,15 @@ impl GroupLayout {
 impl Display for GroupLayout {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("groups")?;
-        for (group, priority) in &self.groups {
+        for (group, priority, patience) in &self.groups {
             write!(f, "-{group}{}", priority.get())?;
+            if let Some(patience) = patience {
+                write!(
+                    f,
+                    "-patience-{}-{}",
+                    patience.min_measured, patience.max_misses
+                )?;
+            }
         }
         if let Some(inputs) = self.measured {
             write!(f, "-measured-{inputs}")?;
@@ -476,6 +498,30 @@ impl<S: Display> Identity for CandidateIdentity<S> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_group_budget_changes_its_persisted_identity() {
+        let named = |maximum: Option<usize>| {
+            GroupLayout {
+                groups: vec![(
+                    "microkernel",
+                    GroupPriority::DEFAULT,
+                    maximum.map(|min_measured| Patience {
+                        min_measured,
+                        max_misses: 0,
+                    }),
+                )],
+                measured: None,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            named(None),
+            format!("groups-microkernel{}", GroupPriority::DEFAULT.get())
+        );
+        assert_ne!(named(None), named(Some(4)));
+        assert_ne!(named(Some(4)), named(Some(8)));
+    }
+
     /// A group layout is a candidate *name*, so editing a configuration
     /// reaches the persisted tuning cache.
     ///
@@ -489,14 +535,17 @@ mod tests {
     fn a_group_layout_names_itself() {
         let shipped = GroupPriority::DEFAULT;
         let raced = GroupLayout {
-            groups: vec![("tile", shipped), ("cubek", shipped)],
+            groups: vec![("tile", shipped, None), ("cubek", shipped, None)],
             measured: None,
         }
         .to_string();
         assert_ne!(
             raced,
             GroupLayout {
-                groups: vec![("tile", shipped), ("cubek", GroupPriority::UNPLANNED)],
+                groups: vec![
+                    ("tile", shipped, None),
+                    ("cubek", GroupPriority::UNPLANNED, None)
+                ],
                 measured: None
             }
             .to_string()
@@ -507,19 +556,19 @@ mod tests {
         assert_ne!(
             raced,
             GroupLayout {
-                groups: vec![("tile", shipped)],
+                groups: vec![("tile", shipped, None)],
                 measured: None
             }
             .to_string()
         );
         assert_ne!(
             GroupLayout {
-                groups: vec![("tile", shipped)],
+                groups: vec![("tile", shipped, None)],
                 measured: None
             }
             .to_string(),
             GroupLayout {
-                groups: vec![("cubek", shipped)],
+                groups: vec![("cubek", shipped, None)],
                 measured: None
             }
             .to_string()
@@ -529,7 +578,7 @@ mod tests {
         assert_ne!(
             raced,
             GroupLayout {
-                groups: vec![("tile", shipped), ("cubek", shipped)],
+                groups: vec![("tile", shipped, None), ("cubek", shipped, None)],
                 measured: Some("at-capacity")
             }
             .to_string()
