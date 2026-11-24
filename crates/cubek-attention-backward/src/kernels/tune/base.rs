@@ -12,6 +12,7 @@ use cubecl::tune::{LocalTuner, Tunable, local_tuner};
 use cubecl::{CubeTuneId, Device};
 use cubek_std::Hardware;
 use cubek_std::autotune::{Autotune, GroupPriority};
+use cubek_std::config::attention_search_patience;
 
 type AttentionBackwardAutotune = Autotune<AttentionBackwardKey, AttentionBackwardTensors, ()>;
 
@@ -36,7 +37,11 @@ pub fn attention_backward(
         let mut autotune = AttentionBackwardAutotune::new(|tensors: &AttentionBackwardTensors| {
             AttentionBackwardKey::from(&tensors.problem())
         });
-        let strategies = autotune.group("microkernel", GroupPriority::DEFAULT);
+        let strategies = autotune.group_with_patience(
+            "microkernel",
+            GroupPriority::DEFAULT,
+            attention_search_patience(),
+        );
         autotune = match hw.plane_dim() {
             Ok(_) => autotune
                 .prioritized(

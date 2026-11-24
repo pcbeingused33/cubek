@@ -16,10 +16,11 @@ use crate::kernels::{
     HypercubeStreamFragmentAttentionRoutine, UnitAttentionRoutine,
 };
 use cubecl::std::tensor::TensorHandle;
-use cubecl::tune::{LocalTuner, Patience, Tunable, TunableSet, local_tuner};
+use cubecl::tune::{LocalTuner, Tunable, TunableSet, local_tuner};
 use cubecl::{CubeTuneId, Device};
 use cubek_std::Hardware;
 use cubek_std::autotune::{Autotune, GroupPriority};
+use cubek_std::config::attention_search_patience;
 use cubek_std::plan::Fastest;
 
 /// The priority each autotune's routines ship at: a caller's to set, as in the matmul family.
@@ -106,25 +107,6 @@ pub fn launch_tuned(
 
 type AttentionAutotune = Autotune<AttentionKey, AttentionTuneInputs, ()>;
 
-/// A positive process override caps each native adaptive prefill and decode search.
-fn search_patience() -> Option<Patience> {
-    #[cfg(all(feature = "std", not(target_family = "wasm")))]
-    {
-        let maximum = std::env::var("CUBEK_ATTENTION_MAX_CANDIDATES")
-            .ok()?
-            .parse::<core::num::NonZeroUsize>()
-            .ok()?;
-        Some(Patience {
-            min_measured: maximum.get(),
-            max_misses: 0,
-        })
-    }
-    #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
-    {
-        None
-    }
-}
-
 /// The routines that serve many query positions: the cube routines, and the hypercube routines for
 /// a prompt's or a chunk's few boxes over many keys, a partial one merged by a second launch. The unit routine is listed only where none of
 /// them can run, for want of a plane width the device commits to: elsewhere measuring its
@@ -139,7 +121,8 @@ fn many_queries(
     priority: GroupPriority,
 ) -> TunableSet<AttentionKey, AttentionTuneInputs, ()> {
     let mut autotune = AttentionAutotune::new(AttentionTuneInputs::many_queries_key);
-    let routines = autotune.group_with_patience("microkernel", priority, search_patience());
+    let routines =
+        autotune.group_with_patience("microkernel", priority, attention_search_patience());
     autotune = autotune.prioritized(
         &routines,
         AttentionRoutineCandidate::list(CubeStagedAttentionRoutine, hw),
@@ -192,7 +175,8 @@ fn one_query(
     priority: GroupPriority,
 ) -> TunableSet<AttentionKey, AttentionTuneInputs, ()> {
     let mut autotune = AttentionAutotune::new(AttentionTuneInputs::one_query_key);
-    let routines = autotune.group_with_patience("microkernel", priority, search_patience());
+    let routines =
+        autotune.group_with_patience("microkernel", priority, attention_search_patience());
     autotune = autotune
         .read_cold(AttentionTuneInputs::one_query_roofline)
         .prioritized(

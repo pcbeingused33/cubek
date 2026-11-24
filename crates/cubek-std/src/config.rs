@@ -70,3 +70,23 @@ impl RuntimeConfig for CubekConfig {
         &[("burn.toml", "cubek"), ("Burn.toml", "cubek")]
     }
 }
+
+/// Caps a native adaptive attention search after the configured number of successful candidates.
+/// Forward and backward searches share the optional `CUBEK_ATTENTION_MAX_CANDIDATES` override.
+pub fn attention_search_patience() -> Option<cubecl::tune::Patience> {
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    {
+        let maximum = std::env::var("CUBEK_ATTENTION_MAX_CANDIDATES")
+            .ok()?
+            .parse::<core::num::NonZeroUsize>()
+            .ok()?;
+        Some(cubecl::tune::Patience {
+            min_measured: maximum.get(),
+            max_misses: 0,
+        })
+    }
+    #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
+    {
+        None
+    }
+}
